@@ -69,12 +69,14 @@
 #define FIB_BAJO_MAX_FACTOR         0.25f // Máximo en fase baja del temblor
 #define FIB_ALTO_MIN_FACTOR         0.75f // Mínimo en fase alta del temblor
 #define FIB_ALTO_MAX_FACTOR         1.00f // Máximo en fase alta del temblor
+#define TIEMPO_CARGA_SHOCK_MS       2265  // Carga del desfibrilador (sigue fibrilando hasta el golpe)
 #define TIEMPO_SHOCK_MS             450   // Duración del tirón profundo de desfibrilación (ms)
 #define TIEMPO_PAUSA_POST_SHOCK_MS  1200  // Silencio post-descarga antes de latir (ms)
 
 #define DEBOUNCE_MS                 50   // Antirrebote de botones (ms)
 #define INTERVALO_SERVOS_MS         15   // Refresco de servos (~66 Hz, suave para SG90)
 #define MOSTRAR_MONITOR_SERIE       1    // 1 = Imprime estado por Serial (115200), 0 = Off
+#define ENVIAR_EVENTOS_AUDIO        1    // 1 = Emite eventos cortos (@S1, @S2, @FIB, @SHOCK...) para la PC
 
 // ============================================================================
 // 4. ESTADOS Y ESTRUCTURAS INTERNAS
@@ -156,8 +158,13 @@ bool fibFaseAlta = false;
 unsigned long ultimoTemblorMs = 0;
 unsigned long inicioDesfibrilacionMs = 0;
 
-// Variables Monitor Serie
+// Variables Monitor Serie y eventos de audio para PC
 unsigned long ultimoReporteSerialMs = 0;
+bool s1EmitidoEnCiclo = false;
+bool s2EmitidoEnCiclo = false;
+bool shockEmitido = false;
+bool pausaShockEmitida = false;
+bool estadoIdleEmitido = false;
 
 // ============================================================================
 // FUNCIONES AUXILIARES
@@ -241,6 +248,26 @@ void imprimirEvento(const char *mensaje) {
 #endif
 }
 
+void emitirEventoAudio(const char *evento) {
+#if ENVIAR_EVENTOS_AUDIO
+  Serial.println(evento);
+#endif
+}
+
+void emitirLatidoAudio(const char *tipo, float escalaAmplitud) {
+#if ENVIAR_EVENTOS_AUDIO
+  int fuerza = constrain((int)(escalaAmplitud * 100.0f + 0.5f), 20, 150);
+  Serial.print(tipo);
+  Serial.print(',');
+  Serial.println(fuerza);
+#endif
+}
+
+void reiniciarCicloAudio() {
+  s1EmitidoEnCiclo = false;
+  s2EmitidoEnCiclo = false;
+}
+
 // Reinicia el acumulador de muestras del MAX30102
 void reiniciarFiltroSensor() {
   dedoDetectado = false;
@@ -274,6 +301,8 @@ void actualizarSensorMax30102(unsigned long ahora) {
     if (dedoDetectado) {
       reiniciarFiltroSensor();
       imprimirEvento("[SENSOR] Dedo retirado -> Corazon en espera.");
+      estadoIdleEmitido = true;
+      emitirEventoAudio("@IDLE");
     }
     return;
   }
@@ -282,6 +311,7 @@ void actualizarSensorMax30102(unsigned long ahora) {
     dedoDetectado = true;
     ultimoLatidoSensorMs = 0;
     imprimirEvento("[SENSOR] Dedo detectado -> Midiendo pulso...");
+    emitirEventoAudio("@DEDO");
   }
 
   // Detección de latido por onda infrarroja
@@ -316,17 +346,24 @@ void gestionarBotones(unsigned long ahora) {
     if (modoActual == MODO_SENSOR) {
       modoActual = MODO_POTENCIOMETRO;
       faseCiclo = 0.0f;
+      reiniciarCicloAudio();
+      estadoIdleEmitido = false;
       imprimirEvento("[MODO] Potenciometro (Base)");
+      emitirEventoAudio("@MODO,POT");
     } else {
       modoActual = MODO_SENSOR;
       reiniciarFiltroSensor();
       faseCiclo = 0.0f;
+      reiniciarCicloAudio();
+      estadoIdleEmitido = true;
       llevarAReposo();
       if (!sensorDisponible) {
         imprimirEvento("[AVISO] Modo Sensor activo, pero no se detecto el MAX30102 por I2C.");
       } else {
         imprimirEvento("[MODO] Sensor MAX30102 (Apoye el dedo)");
       }
+      emitirEventoAudio("@MODO,SEN");
+      emitirEventoAudio("@IDLE");
     }
   }
 
@@ -335,7 +372,9 @@ void gestionarBotones(unsigned long ahora) {
     if (modoActual == MODO_ARRITMIA) {
       modoActual = modoPrevioArritmia;
       faseCiclo = 0.0f;
+      reiniciarCicloAudio();
       imprimirEvento("[MODO] Saliendo de Arritmia -> Volviendo al modo anterior");
+      emitirEventoAudio(modoActual == MODO_SENSOR ? "@MODO,SEN" : "@MODO,POT");
     } else {
       // Guardar a qué modo volver (Potenciómetro o Sensor)
       if (modoActual == MODO_SENSOR) {
@@ -347,7 +386,10 @@ void gestionarBotones(unsigned long ahora) {
       indiceArritmia = 0;
       enPausaArritmia = false;
       faseCiclo = 0.0f;
+      reiniciarCicloAudio();
+      estadoIdleEmitido = false;
       imprimirEvento("[MODO] Arritmia activada");
+      emitirEventoAudio("@MODO,ARR");
     }
   }
 
@@ -356,12 +398,20 @@ void gestionarBotones(unsigned long ahora) {
     if (modoActual != MODO_FIBRILACION) {
       modoActual = MODO_FIBRILACION;
       ultimoTemblorMs = 0;
+      reiniciarCicloAudio();
+      estadoIdleEmitido = false;
       digitalWrite(PIN_LED_LATIDO, LOW);
       imprimirEvento("[MODO] ¡FIBRILACION! Presione de nuevo para desfibrilar.");
+      emitirEventoAudio("@FIB");
     } else {
       modoActual = MODO_DESFIBRILANDO;
       inicioDesfibrilacionMs = ahora;
-      imprimirEvento("[SHOCK] ¡DESFIBRILANDO!");
+      reiniciarCicloAudio();
+      shockEmitido = false;
+      pausaShockEmitida = false;
+      estadoIdleEmitido = false;
+      imprimirEvento("[SHOCK] Cargando desfibrilador...");
+      emitirEventoAudio("@CARGA");
     }
   }
 }
@@ -379,6 +429,7 @@ void ejecutarLatidoCoordinado(unsigned long duracionCicloMs, uint16_t pausaExtra
     if ((ahora - inicioPausaArritmiaMs) >= pausaExtraMs) {
       enPausaArritmia = false;
       faseCiclo = 0.0f;
+      reiniciarCicloAudio();
       indiceArritmia = (indiceArritmia + 1) % TOTAL_PASOS_ARRITMIA;
     }
     return;
@@ -386,8 +437,12 @@ void ejecutarLatidoCoordinado(unsigned long duracionCicloMs, uint16_t pausaExtra
 
   // Avanzar la fase suavemente según el tiempo transcurrido (evita saltos al mover el potenciómetro)
   faseCiclo += (float)dtMs / (float)duracionCicloMs;
+  bool cicloReiniciado = false;
 
   if (faseCiclo >= 1.0f) {
+    reiniciarCicloAudio();
+    cicloReiniciado = true;
+
     if (modoActual == MODO_ARRITMIA) {
       if (pausaExtraMs > 0) {
         enPausaArritmia = true;
@@ -400,6 +455,18 @@ void ejecutarLatidoCoordinado(unsigned long duracionCicloMs, uint16_t pausaExtra
       indiceArritmia = (indiceArritmia + 1) % TOTAL_PASOS_ARRITMIA;
     } else {
       faseCiclo -= (int)faseCiclo; // Mantener continuidad en [0.0, 1.0)
+    }
+  }
+
+  // Emitir eventos instantáneos S1 ("LUB") y S2 ("DUB") sincronizados con la fase real
+  if (!cicloReiniciado) {
+    if (!s1EmitidoEnCiclo) {
+      s1EmitidoEnCiclo = true;
+      estadoIdleEmitido = false;
+      emitirLatidoAudio("@S1", escalaAmplitud);
+    } else if (!s2EmitidoEnCiclo && faseCiclo >= FASE_FIN_SISTOLE) {
+      s2EmitidoEnCiclo = true;
+      emitirLatidoAudio("@S2", escalaAmplitud);
     }
   }
 
@@ -448,20 +515,36 @@ void ejecutarFibrilacion(unsigned long ahora) {
 void ejecutarDesfibrilacion(unsigned long ahora) {
   unsigned long transcurrido = ahora - inicioDesfibrilacionMs;
 
-  if (transcurrido < TIEMPO_SHOCK_MS) {
+  if (transcurrido < TIEMPO_CARGA_SHOCK_MS) {
+    // Fase 0: Cargando desfibrilador (el corazón sigue fibrilando hasta la descarga)
+    ejecutarFibrilacion(ahora);
+  }
+  else if (transcurrido < (TIEMPO_CARGA_SHOCK_MS + TIEMPO_SHOCK_MS)) {
     // Fase 1: Contracción máxima simultánea ("¡Shock!")
+    if (!shockEmitido) {
+      shockEmitido = true;
+      imprimirEvento("[SHOCK] ¡DESFIBRILANDO!");
+      emitirEventoAudio("@SHOCK");
+    }
     moverServos(ANG_SUP_SHOCK, ANG_INF_SHOCK);
     digitalWrite(PIN_LED_LATIDO, HIGH);
   } 
-  else if (transcurrido < (TIEMPO_SHOCK_MS + TIEMPO_PAUSA_POST_SHOCK_MS)) {
+  else if (transcurrido < (TIEMPO_CARGA_SHOCK_MS + TIEMPO_SHOCK_MS + TIEMPO_PAUSA_POST_SHOCK_MS)) {
     // Fase 2: Pausa post-descarga en reposo total
     llevarAReposo();
+    if (!pausaShockEmitida) {
+      pausaShockEmitida = true;
+      emitirEventoAudio("@PAUSA");
+    }
   } 
   else {
     // Fase 3: Recupera el ritmo sinusal normal controlado por el potenciómetro
     modoActual = MODO_POTENCIOMETRO;
     faseCiclo = 0.0f;
+    reiniciarCicloAudio();
+    estadoIdleEmitido = false;
     imprimirEvento("[OK] Ritmo normal restaurado (Potenciometro).");
+    emitirEventoAudio("@OK");
   }
 }
 
@@ -510,7 +593,7 @@ void reportarEstadoSerial(unsigned long ahora) {
 // ============================================================================
 
 void setup() {
-#if MOSTRAR_MONITOR_SERIE
+#if MOSTRAR_MONITOR_SERIE || ENVIAR_EVENTOS_AUDIO
   Serial.begin(115200);
 #endif
 
@@ -541,6 +624,7 @@ void setup() {
 
   ultimoUpdateCicloMs = millis();
   imprimirEvento("[INIT] Corazon listo en Modo Potenciometro.");
+  emitirEventoAudio("@INIT");
 }
 
 void loop() {
@@ -570,7 +654,12 @@ void loop() {
       } else {
         // Sin dedo o calibrando el primer pulso: corazón quieto en reposo
         faseCiclo = 0.0f;
+        reiniciarCicloAudio();
         llevarAReposo();
+        if (!estadoIdleEmitido) {
+          estadoIdleEmitido = true;
+          emitirEventoAudio("@IDLE");
+        }
       }
       break;
     }
