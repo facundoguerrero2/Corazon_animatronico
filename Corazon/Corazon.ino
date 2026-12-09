@@ -37,14 +37,14 @@
 //    Nota: Si en un futuro cambian de "tirar" a "empujar", basta con invertir
 //    los valores de REPOSO y SISTOLE (ej. REPOSO 80 y SISTOLE 30).
 // ============================================================================
-#define ANG_SUP_REPOSO      70   // Ángulo relajado (diástole) servo superior
-#define ANG_SUP_SISTOLE     115   // Ángulo de tracción (sístole) servo superior
+#define ANG_SUP_REPOSO      70  // Ángulo relajado (diástole) servo superior
+#define ANG_SUP_SISTOLE     130   // Ángulo de tracción (sístole) servo superior
 
 #define ANG_INF_REPOSO      70   // Ángulo relajado (diástole) servo inferior
-#define ANG_INF_SISTOLE     125   // Ángulo de tracción (sístole) servo inferior
+#define ANG_INF_SISTOLE     145   // Ángulo de tracción (sístole) servo inferior
 
-#define ANG_SUP_SHOCK       155  // Contracción profunda al desfibrilar (superior, máx 180)
-#define ANG_INF_SHOCK       160  // Contracción profunda al desfibrilar (inferior, máx 180)
+#define ANG_SUP_SHOCK       175  // Contracción profunda al desfibrilar (superior, máx 180)
+#define ANG_INF_SHOCK       180  // Contracción profunda al desfibrilar (inferior, máx 180)
 
 // ============================================================================
 // 3. PARÁMETROS FISIOLÓGICOS Y DE FUNCIONAMIENTO
