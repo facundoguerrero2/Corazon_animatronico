@@ -57,14 +57,16 @@
 
 #define BPM_SENSOR_MIN           45     // Límite inferior válido para lecturas MAX30102
 #define BPM_SENSOR_MAX           180    // Límite superior válido para lecturas MAX30102
-#define LED_BRILLO_IR_SENSOR     0x1F   // Potencia LED IR (0x00..0xFF)
+#define LED_BRILLO_IR_SENSOR     0x3C   // Potencia LED IR (0x00..0xFF)
 #define LED_BRILLO_RED_SENSOR    0x0A   // Potencia LED Rojo (0x00..0xFF)
 #define UMBRAL_DEDO_IR           40000L // Valor IR mínimo para considerar que hay dedo
 #define TIEMPO_ESTABILIZACION_MS 500    // Espera inicial al apoyar el dedo (ms)
-#define UMBRAL_AC_MIN            35.0f  // Amplitud AC mínima para evitar ruido sin pulso
+#define UMBRAL_AC_MIN            15.0f  // Amplitud AC mínima para evitar ruido sin pulso
 #define PERIODO_REFRACTARIO_MS   300    // Ignora falsos rebotes muy juntos (< 300 ms)
-#define TIMEOUT_PULSO_SENSOR_MS  2000   // Si pasan >2 s sin pulso, vuelve a espera
+#define TIMEOUT_PULSO_SENSOR_MS  3500   // Si pasan >2 s sin pulso, vuelve a espera
 #define REINTENTO_SENSOR_MS      2000   // Reintento I2C si el sensor no respondió al inicio
+#define VENTANA_BPM_PANTALLA     10     // Ventana de latidos (~8-10 s) suavizada para pantalla
+#define SALTO_MAX_BPM_VALIDO     28.0f  // Descarta pico aislado por movimiento del dedo
 
 // Proporciones dentro de un ciclo cardíaco (0.0 a 1.0):
 // Sístole rápida (~32% del ciclo) y Diástole más lenta + pausa (~68% del ciclo)
@@ -164,11 +166,15 @@ float picoAdaptativoSensor = 0.0f;
 bool enPicoSensor = false;
 bool latidoEmitidoEnPicoSensor = false;
 float maxEnPicoSensor = 0.0f;
-unsigned long tiempoMaxPicoSensor = 0;
-byte historialBpm[4];
+unsigned long contadorMuestrasSensor = 0;
+unsigned long muestraMaxPicoSensor = 0;
+unsigned long ultimaMuestraLatidoSensor = 0;
+byte historialBpm[VENTANA_BPM_PANTALLA];
 byte indiceHistorial = 0;
 byte muestrasValidas = 0;
+byte rechazosBpmConsecutivos = 0;
 unsigned long ultimoLatidoSensorMs = 0;
+float bpmPantallaFilt = 75.0f;
 int bpmSensor = 75;
 
 // Variables Arritmia, Fibrilación y Desfibrilación
@@ -306,10 +312,14 @@ void reiniciarFiltroSensor() {
   enPicoSensor = false;
   latidoEmitidoEnPicoSensor = false;
   maxEnPicoSensor = 0.0f;
-  tiempoMaxPicoSensor = 0;
+  contadorMuestrasSensor = 0;
+  muestraMaxPicoSensor = 0;
+  ultimaMuestraLatidoSensor = 0;
   indiceHistorial = 0;
   muestrasValidas = 0;
+  rechazosBpmConsecutivos = 0;
   ultimoLatidoSensorMs = 0;
+  bpmPantallaFilt = 75.0f;
   bpmSensor = 75;
   if (sensorDisponible) {
     sensorPulso.clearFIFO();
@@ -353,35 +363,73 @@ void dispararLatidoSensor(unsigned long ahora) {
   ultimoUpdateServoMs = ahora - INTERVALO_SERVOS_MS; // Respuesta inmediata de servos
 }
 
-void registrarLatidoSensor(unsigned long tiempoPico) {
-  if (ultimoLatidoSensorMs == 0) {
-    ultimoLatidoSensorMs = tiempoPico;
+void registrarLatidoSensor(unsigned long muestraPico, unsigned long ahora) {
+  if (ultimaMuestraLatidoSensor == 0) {
+    ultimaMuestraLatidoSensor = muestraPico;
+    ultimoLatidoSensorMs = ahora;
     return;
   }
 
-  unsigned long delta = tiempoPico - ultimoLatidoSensorMs;
-  if (delta < PERIODO_REFRACTARIO_MS) {
+  // Cada muestra del FIFO del MAX30102 equivale exactamente a 10 ms (100 Hz efectivos)
+  unsigned long deltaMs = (muestraPico - ultimaMuestraLatidoSensor) * 10UL;
+  if (deltaMs < PERIODO_REFRACTARIO_MS) {
     return;
   }
 
-  float bpmInstantaneo = 60000.0f / (float)delta;
-  ultimoLatidoSensorMs = tiempoPico;
+  float bpmInstantaneo = 60000.0f / (float)deltaMs;
+  ultimaMuestraLatidoSensor = muestraPico;
+  ultimoLatidoSensorMs = ahora;
 
-  if (bpmInstantaneo >= BPM_SENSOR_MIN && bpmInstantaneo <= BPM_SENSOR_MAX) {
-    historialBpm[indiceHistorial] = (byte)(bpmInstantaneo + 0.5f);
-    indiceHistorial = (indiceHistorial + 1) % 4;
-    if (muestrasValidas < 4) muestrasValidas++;
+  if (bpmInstantaneo < BPM_SENSOR_MIN || bpmInstantaneo > BPM_SENSOR_MAX) {
+    return;
+  }
 
-    int suma = 0;
-    for (byte i = 0; i < muestrasValidas; i++) {
-      suma += historialBpm[i];
+  // Rechaza un pico aislado por movimiento del dedo; si se repite 2 veces seguidas, acepta el cambio real
+  if (muestrasValidas >= 4 && fabs(bpmInstantaneo - bpmPantallaFilt) > SALTO_MAX_BPM_VALIDO) {
+    rechazosBpmConsecutivos++;
+    if (rechazosBpmConsecutivos < 2) {
+      return;
     }
-    bpmSensor = suma / muestrasValidas;
-    pulsoListo = true;
   }
+  rechazosBpmConsecutivos = 0;
+
+  historialBpm[indiceHistorial] = (byte)(bpmInstantaneo + 0.5f);
+  indiceHistorial = (indiceHistorial + 1) % VENTANA_BPM_PANTALLA;
+  if (muestrasValidas < VENTANA_BPM_PANTALLA) {
+    muestrasValidas++;
+  }
+
+  // Promedio recortado (descarta mínimo y máximo si hay >= 5 latidos) estilo monitor hospitalario
+  int suma = 0;
+  byte minVal = 255;
+  byte maxVal = 0;
+  for (byte i = 0; i < muestrasValidas; i++) {
+    byte v = historialBpm[i];
+    suma += v;
+    if (v < minVal) minVal = v;
+    if (v > maxVal) maxVal = v;
+  }
+
+  float promedioVentana;
+  if (muestrasValidas >= 5) {
+    promedioVentana = (float)(suma - minVal - maxVal) / (float)(muestrasValidas - 2);
+  } else {
+    promedioVentana = (float)suma / (float)muestrasValidas;
+  }
+
+  if (!pulsoListo) {
+    bpmPantallaFilt = promedioVentana;
+  } else {
+    bpmPantallaFilt += 0.25f * (promedioVentana - bpmPantallaFilt);
+  }
+
+  bpmSensor = (int)(bpmPantallaFilt + 0.5f);
+  pulsoListo = true;
 }
 
 void procesarMuestraSensor(uint32_t valorIR, unsigned long ahora) {
+  contadorMuestrasSensor++;
+
   // Verificar si hay un dedo apoyado en el sensor
   if (valorIR < (uint32_t)UMBRAL_DEDO_IR) {
     if (dedoDetectado) {
@@ -404,8 +452,12 @@ void procesarMuestraSensor(uint32_t valorIR, unsigned long ahora) {
     picoAdaptativoSensor = 0.0f;
     enPicoSensor = false;
     latidoEmitidoEnPicoSensor = false;
+    ultimaMuestraLatidoSensor = 0;
     ultimoLatidoSensorMs = 0;
     ultimoDisparoSensorMs = 0;
+    indiceHistorial = 0;
+    muestrasValidas = 0;
+    rechazosBpmConsecutivos = 0;
     if (modoActual == MODO_SENSOR) {
       imprimirEvento("[SENSOR] Dedo detectado -> Midiendo pulso...");
       emitirEventoAudio("@DEDO");
@@ -442,7 +494,7 @@ void procesarMuestraSensor(uint32_t valorIR, unsigned long ahora) {
 
   // 4. Detección 1 a 1 con histéresis:
   //    - Dispara el latido en el flanco de subida para mínima latencia (solo si estamos en MODO_SENSOR)
-  //    - Calcula el BPM exacto con el tiempo del pico sistólico
+  //    - Calcula el BPM suavizado para pantalla con el tiempo exacto del pico sistólico
   if (!enPicoSensor) {
     bool refDisparo = (ultimoDisparoSensorMs == 0) || ((ahora - ultimoDisparoSensorMs) >= PERIODO_REFRACTARIO_MS);
     bool refPico = (ultimoLatidoSensorMs == 0) || ((ahora - ultimoLatidoSensorMs) >= PERIODO_REFRACTARIO_MS);
@@ -450,7 +502,7 @@ void procesarMuestraSensor(uint32_t valorIR, unsigned long ahora) {
       enPicoSensor = true;
       latidoEmitidoEnPicoSensor = false;
       maxEnPicoSensor = senalFiltradaSensor;
-      tiempoMaxPicoSensor = ahora;
+      muestraMaxPicoSensor = contadorMuestrasSensor;
       if (modoActual == MODO_SENSOR) {
         dispararLatidoSensor(ahora);
       } else {
@@ -460,16 +512,16 @@ void procesarMuestraSensor(uint32_t valorIR, unsigned long ahora) {
   } else {
     if (senalFiltradaSensor > maxEnPicoSensor) {
       maxEnPicoSensor = senalFiltradaSensor;
-      tiempoMaxPicoSensor = ahora;
+      muestraMaxPicoSensor = contadorMuestrasSensor;
     } else if (!latidoEmitidoEnPicoSensor && senalFiltradaSensor < (maxEnPicoSensor * 0.90f)) {
       latidoEmitidoEnPicoSensor = true;
-      registrarLatidoSensor(tiempoMaxPicoSensor);
+      registrarLatidoSensor(muestraMaxPicoSensor, ahora);
     }
 
     if (senalFiltradaSensor < umbralBajo) {
       if (!latidoEmitidoEnPicoSensor) {
         latidoEmitidoEnPicoSensor = true;
-        registrarLatidoSensor(tiempoMaxPicoSensor);
+        registrarLatidoSensor(muestraMaxPicoSensor, ahora);
       }
       enPicoSensor = false;
     }
@@ -500,10 +552,12 @@ void actualizarSensorMax30102(unsigned long ahora) {
   // Si pasa demasiado tiempo sin detectar un latido con el dedo apoyado, volver a espera
   if (dedoDetectado && ultimoDisparoSensorMs > 0 && (ahoraLectura - ultimoDisparoSensorMs) > TIMEOUT_PULSO_SENSOR_MS) {
     pulsoListo = false;
+    ultimaMuestraLatidoSensor = 0;
     ultimoLatidoSensorMs = 0;
     ultimoDisparoSensorMs = 0;
     indiceHistorial = 0;
     muestrasValidas = 0;
+    rechazosBpmConsecutivos = 0;
     if (modoActual == MODO_SENSOR && !estadoIdleEmitido) {
       estadoIdleEmitido = true;
       emitirEventoAudio("@IDLE");
