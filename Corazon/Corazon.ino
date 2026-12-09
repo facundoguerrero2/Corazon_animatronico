@@ -3,12 +3,12 @@
  * PROYECTO ROBÓTICA: CORAZÓN ARTIFICIAL 
  * ============================================================================
  * Hardware:
- *  - Servo Superior (Aurícula / Sup. Derecha)  -> Pin 10
- *  - Servo Inferior (Ventrículo / Inf. Derecha)-> Pin 11
+ *  - Servo Superior (Aurícula / Sup. Derecha)  -> Pin 5 (giro normal)
+ *  - Servo Inferior (Ventrículo / Inf. Derecha)-> Pin 6 (giro invertido / espejado)
  *  - Potenciómetro (Control de BPM base)       -> Pin A0
- *  - Botón 1 (Modo Sensor MAX30102)            -> Pin 2 ( a GND, INPUT_PULLUP )
- *  - Botón 2 (Modo Arritmia)                   -> Pin 3 ( a GND, INPUT_PULLUP )
- *  - Botón 3 (Fibrilación / Desfibrilación)    -> Pin 4 ( a GND, INPUT_PULLUP )
+ *  - Botón 1 (Modo Sensor MAX30102)            -> Pin 9 ( a GND, INPUT_PULLUP )
+ *  - Botón 2 (Modo Arritmia)                   -> Pin 10 ( a GND, INPUT_PULLUP )
+ *  - Botón 3 (Fibrilación / Desfibrilación)    -> Pin 11 ( a GND, INPUT_PULLUP )
  *  - Sensor MAX30102 (I2C)                     -> SDA: A4 | SCL: A5
  *
  * ============================================================================
@@ -17,34 +17,37 @@
 #include <Servo.h>
 #include <Wire.h>
 #include "MAX30105.h"
-#include "heartRate.h"
 
 // ============================================================================
 // 1. CONFIGURACIÓN DE PINES
 // ============================================================================
-#define PIN_SERVO_SUP       10   // Servo parte frontal superior derecha
-#define PIN_SERVO_INF       11   // Servo parte frontal inferior derecha
+#define PIN_SERVO_SUP       5   // Servo parte frontal superior derecha (giro normal)
+#define PIN_SERVO_INF       6   // Servo parte frontal inferior derecha (giro invertido / espejado)
 #define PIN_POT             A0   // Potenciómetro de control de BPM
 
-#define PIN_BTN_SENSOR      2    // Botón 1: Alterna Modo Sensor MAX30102
-#define PIN_BTN_ARRITMIA    3    // Botón 2: Alterna Modo Arritmia
-#define PIN_BTN_FIBRILACION 4    // Botón 3: Fibrilación -> Desfibrilación
+#define PIN_BTN_SENSOR      9    // Botón 1: Alterna Modo Sensor MAX30102
+#define PIN_BTN_ARRITMIA    10   // Botón 2: Alterna Modo Arritmia
+#define PIN_BTN_FIBRILACION 11   // Botón 3: Fibrilación -> Desfibrilación
 
 #define PIN_LED_LATIDO      LED_BUILTIN // LED interno (Pin 13) acompaña el pulso
 
 // ============================================================================
 // 2. CONFIGURACIÓN DE ÁNGULOS DE SERVOS (0° a 180°)
-//    Nota: Si en un futuro cambian de "tirar" a "empujar", basta con invertir
-//    los valores de REPOSO y SISTOLE (ej. REPOSO 80 y SISTOLE 30).
+//    Nota: Los ángulos de ambos servos se definen en el mismo sentido lógico
+//    (REPOSO -> SISTOLE -> SHOCK). Como el servo inferior está montado
+//    espejado, moverServos() invierte automáticamente su giro (180 - ángulo)
+//    cuando SERVO_INF_INVERTIDO vale 1.
 // ============================================================================
-#define ANG_SUP_REPOSO      70  // Ángulo relajado (diástole) servo superior
-#define ANG_SUP_SISTOLE     130   // Ángulo de tracción (sístole) servo superior
+#define SERVO_INF_INVERTIDO 1    // 1 = giro invertido (espejado: 180 - ángulo), 0 = normal
 
-#define ANG_INF_REPOSO      70   // Ángulo relajado (diástole) servo inferior
-#define ANG_INF_SISTOLE     145   // Ángulo de tracción (sístole) servo inferior
+#define ANG_SUP_REPOSO      70   // Ángulo relajado (diástole) servo superior
+#define ANG_SUP_SISTOLE     130  // Ángulo de tracción (sístole) servo superior
+
+#define ANG_INF_REPOSO      70   // Ángulo lógico relajado (físico: 110° si está invertido)
+#define ANG_INF_SISTOLE     145  // Ángulo lógico de tracción (físico: 35° si está invertido)
 
 #define ANG_SUP_SHOCK       175  // Contracción profunda al desfibrilar (superior, máx 180)
-#define ANG_INF_SHOCK       180  // Contracción profunda al desfibrilar (inferior, máx 180)
+#define ANG_INF_SHOCK       180  // Contracción profunda lógica (físico: 0° si está invertido)
 
 // ============================================================================
 // 3. PARÁMETROS FISIOLÓGICOS Y DE FUNCIONAMIENTO
@@ -52,9 +55,16 @@
 #define BPM_MIN             60   // BPM mínimos con potenciómetro
 #define BPM_MAX             200  // BPM máximos con potenciómetro
 
-#define BPM_SENSOR_MIN      45   // Límite inferior válido para lecturas MAX30102
-#define BPM_SENSOR_MAX      180  // Límite superior válido para lecturas MAX30102
-#define UMBRAL_DEDO_IR      50000L // Valor IR mínimo para considerar que hay dedo
+#define BPM_SENSOR_MIN           45     // Límite inferior válido para lecturas MAX30102
+#define BPM_SENSOR_MAX           180    // Límite superior válido para lecturas MAX30102
+#define LED_BRILLO_IR_SENSOR     0x1F   // Potencia LED IR (0x00..0xFF)
+#define LED_BRILLO_RED_SENSOR    0x0A   // Potencia LED Rojo (0x00..0xFF)
+#define UMBRAL_DEDO_IR           40000L // Valor IR mínimo para considerar que hay dedo
+#define TIEMPO_ESTABILIZACION_MS 500    // Espera inicial al apoyar el dedo (ms)
+#define UMBRAL_AC_MIN            35.0f  // Amplitud AC mínima para evitar ruido sin pulso
+#define PERIODO_REFRACTARIO_MS   300    // Ignora falsos rebotes muy juntos (< 300 ms)
+#define TIMEOUT_PULSO_SENSOR_MS  2000   // Si pasan >2 s sin pulso, vuelve a espera
+#define REINTENTO_SENSOR_MS      2000   // Reintento I2C si el sensor no respondió al inicio
 
 // Proporciones dentro de un ciclo cardíaco (0.0 a 1.0):
 // Sístole rápida (~32% del ciclo) y Diástole más lenta + pausa (~68% del ciclo)
@@ -122,7 +132,7 @@ Servo servoInf;
 MAX30105 sensorPulso;
 
 ModoCorazon modoActual = MODO_POTENCIOMETRO;
-ModoCorazon modoPrevioArritmia = MODO_POTENCIOMETRO;
+ModoCorazon modoBase = MODO_POTENCIOMETRO; // Último modo base activo (Potenciómetro o Sensor)
 
 Boton btnSensor      = { PIN_BTN_SENSOR,      HIGH, HIGH, 0 };
 Boton btnArritmia    = { PIN_BTN_ARRITMIA,    HIGH, HIGH, 0 };
@@ -140,10 +150,21 @@ int angActualInf = -1;
 float potFiltrado = 512.0f;
 int bpmPotenciometro = 75;
 
-// Variables Sensor MAX30102
+// Variables Sensor MAX30102 (detector adaptativo a 100 Hz + disparo 1 a 1)
 bool sensorDisponible = false;
 bool dedoDetectado = false;
 bool pulsoListo = false;
+bool latidoSensorActivo = false;
+unsigned long inicioDedoMs = 0;
+unsigned long ultimoReintentoSensorMs = 0;
+unsigned long ultimoDisparoSensorMs = 0;
+float dcFiltSensor = 0.0f;
+float senalFiltradaSensor = 0.0f;
+float picoAdaptativoSensor = 0.0f;
+bool enPicoSensor = false;
+bool latidoEmitidoEnPicoSensor = false;
+float maxEnPicoSensor = 0.0f;
+unsigned long tiempoMaxPicoSensor = 0;
 byte historialBpm[4];
 byte indiceHistorial = 0;
 byte muestrasValidas = 0;
@@ -174,6 +195,10 @@ bool estadoIdleEmitido = false;
 void moverServos(int angSup, int angInf) {
   angSup = constrain(angSup, 0, 180);
   angInf = constrain(angInf, 0, 180);
+
+#if SERVO_INF_INVERTIDO
+  angInf = 180 - angInf;
+#endif
 
   if (angSup != angActualSup) {
     servoSup.write(angSup);
@@ -268,16 +293,44 @@ void reiniciarCicloAudio() {
   s2EmitidoEnCiclo = false;
 }
 
-// Reinicia el acumulador de muestras del MAX30102
+// Reinicia el filtro adaptativo y el acumulador de muestras del MAX30102
 void reiniciarFiltroSensor() {
   dedoDetectado = false;
   pulsoListo = false;
+  latidoSensorActivo = false;
+  inicioDedoMs = 0;
+  ultimoDisparoSensorMs = 0;
+  dcFiltSensor = 0.0f;
+  senalFiltradaSensor = 0.0f;
+  picoAdaptativoSensor = 0.0f;
+  enPicoSensor = false;
+  latidoEmitidoEnPicoSensor = false;
+  maxEnPicoSensor = 0.0f;
+  tiempoMaxPicoSensor = 0;
   indiceHistorial = 0;
   muestrasValidas = 0;
   ultimoLatidoSensorMs = 0;
+  bpmSensor = 75;
   if (sensorDisponible) {
     sensorPulso.clearFIFO();
   }
+}
+
+bool iniciarSensorMax30102() {
+  if (!sensorPulso.begin(Wire, I2C_SPEED_STANDARD)) {
+    sensorDisponible = false;
+    return false;
+  }
+
+  // 400 Hz / 4 muestras promediadas = 100 Hz efectivos, solo Red + IR (ledMode = 2)
+  sensorPulso.setup(LED_BRILLO_IR_SENSOR, 4, 2, 400, 411, 4096);
+  sensorPulso.setPulseAmplitudeIR(LED_BRILLO_IR_SENSOR);
+  sensorPulso.setPulseAmplitudeRed(LED_BRILLO_RED_SENSOR);
+  sensorPulso.clearFIFO();
+
+  sensorDisponible = true;
+  reiniciarFiltroSensor();
+  return true;
 }
 
 // ============================================================================
@@ -291,49 +344,170 @@ void actualizarPotenciometro() {
   bpmPotenciometro = constrain(bpmPotenciometro, BPM_MIN, BPM_MAX);
 }
 
-void actualizarSensorMax30102(unsigned long ahora) {
-  if (!sensorDisponible) return;
+void dispararLatidoSensor(unsigned long ahora) {
+  latidoSensorActivo = true;
+  faseCiclo = 0.0f;
+  reiniciarCicloAudio();
+  estadoIdleEmitido = false;
+  ultimoDisparoSensorMs = ahora;
+  ultimoUpdateServoMs = ahora - INTERVALO_SERVOS_MS; // Respuesta inmediata de servos
+}
 
-  long valorIR = sensorPulso.getIR();
+void registrarLatidoSensor(unsigned long tiempoPico) {
+  if (ultimoLatidoSensorMs == 0) {
+    ultimoLatidoSensorMs = tiempoPico;
+    return;
+  }
 
+  unsigned long delta = tiempoPico - ultimoLatidoSensorMs;
+  if (delta < PERIODO_REFRACTARIO_MS) {
+    return;
+  }
+
+  float bpmInstantaneo = 60000.0f / (float)delta;
+  ultimoLatidoSensorMs = tiempoPico;
+
+  if (bpmInstantaneo >= BPM_SENSOR_MIN && bpmInstantaneo <= BPM_SENSOR_MAX) {
+    historialBpm[indiceHistorial] = (byte)(bpmInstantaneo + 0.5f);
+    indiceHistorial = (indiceHistorial + 1) % 4;
+    if (muestrasValidas < 4) muestrasValidas++;
+
+    int suma = 0;
+    for (byte i = 0; i < muestrasValidas; i++) {
+      suma += historialBpm[i];
+    }
+    bpmSensor = suma / muestrasValidas;
+    pulsoListo = true;
+  }
+}
+
+void procesarMuestraSensor(uint32_t valorIR, unsigned long ahora) {
   // Verificar si hay un dedo apoyado en el sensor
-  if (valorIR < UMBRAL_DEDO_IR) {
+  if (valorIR < (uint32_t)UMBRAL_DEDO_IR) {
     if (dedoDetectado) {
       reiniciarFiltroSensor();
-      imprimirEvento("[SENSOR] Dedo retirado -> Corazon en espera.");
-      estadoIdleEmitido = true;
-      emitirEventoAudio("@IDLE");
+      if (modoActual == MODO_SENSOR) {
+        imprimirEvento("[SENSOR] Dedo retirado -> Corazon en espera.");
+        estadoIdleEmitido = true;
+        emitirEventoAudio("@IDLE");
+      }
     }
     return;
   }
 
+  // Inicialización instantánea del filtro DC al apoyar el dedo
   if (!dedoDetectado) {
     dedoDetectado = true;
+    inicioDedoMs = ahora;
+    dcFiltSensor = (float)valorIR;
+    senalFiltradaSensor = 0.0f;
+    picoAdaptativoSensor = 0.0f;
+    enPicoSensor = false;
+    latidoEmitidoEnPicoSensor = false;
     ultimoLatidoSensorMs = 0;
-    imprimirEvento("[SENSOR] Dedo detectado -> Midiendo pulso...");
-    emitirEventoAudio("@DEDO");
+    ultimoDisparoSensorMs = 0;
+    if (modoActual == MODO_SENSOR) {
+      imprimirEvento("[SENSOR] Dedo detectado -> Midiendo pulso...");
+      emitirEventoAudio("@DEDO");
+    }
+    return;
   }
 
-  // Detección de latido por onda infrarroja
-  if (checkForBeat(valorIR)) {
-    if (ultimoLatidoSensorMs > 0) {
-      unsigned long delta = ahora - ultimoLatidoSensorMs;
-      float bpmInstantaneo = 60000.0f / (float)delta;
+  // Breve estabilización mientras se acomoda el dedo sobre el sensor
+  if ((ahora - inicioDedoMs) < TIEMPO_ESTABILIZACION_MS) {
+    dcFiltSensor += 0.15f * ((float)valorIR - dcFiltSensor);
+    return;
+  }
 
-      if (bpmInstantaneo >= BPM_SENSOR_MIN && bpmInstantaneo <= BPM_SENSOR_MAX) {
-        historialBpm[indiceHistorial] = (byte)(bpmInstantaneo + 0.5f);
-        indiceHistorial = (indiceHistorial + 1) % 4;
-        if (muestrasValidas < 4) muestrasValidas++;
+  // 1. Paso-alto rápido: elimina DC y sigue la deriva si cambia un poco la presión
+  dcFiltSensor += 0.03f * ((float)valorIR - dcFiltSensor);
+  // En sístole entra sangre -> absorbe más IR -> valorIR baja -> invertimos para tener pico positivo
+  float senalRaw = dcFiltSensor - (float)valorIR;
 
-        int suma = 0;
-        for (byte i = 0; i < muestrasValidas; i++) {
-          suma += historialBpm[i];
-        }
-        bpmSensor = suma / muestrasValidas;
-        pulsoListo = true;
+  // 2. Paso-bajo (~3.2 Hz a 100 Hz): limpia ruido y muesca dicrótica
+  senalFiltradaSensor += 0.20f * (senalRaw - senalFiltradaSensor);
+
+  // 3. Envolvente adaptativa: se ajusta automáticamente a pulsos suaves o fuertes
+  if (senalFiltradaSensor > picoAdaptativoSensor) {
+    picoAdaptativoSensor += 0.25f * (senalFiltradaSensor - picoAdaptativoSensor);
+  } else {
+    picoAdaptativoSensor *= 0.995f;
+  }
+
+  float umbralAlto = picoAdaptativoSensor * 0.45f;
+  if (umbralAlto < UMBRAL_AC_MIN) {
+    umbralAlto = UMBRAL_AC_MIN;
+  }
+  float umbralBajo = umbralAlto * 0.35f;
+
+  // 4. Detección 1 a 1 con histéresis:
+  //    - Dispara el latido en el flanco de subida para mínima latencia (solo si estamos en MODO_SENSOR)
+  //    - Calcula el BPM exacto con el tiempo del pico sistólico
+  if (!enPicoSensor) {
+    bool refDisparo = (ultimoDisparoSensorMs == 0) || ((ahora - ultimoDisparoSensorMs) >= PERIODO_REFRACTARIO_MS);
+    bool refPico = (ultimoLatidoSensorMs == 0) || ((ahora - ultimoLatidoSensorMs) >= PERIODO_REFRACTARIO_MS);
+    if (senalFiltradaSensor > umbralAlto && refDisparo && refPico) {
+      enPicoSensor = true;
+      latidoEmitidoEnPicoSensor = false;
+      maxEnPicoSensor = senalFiltradaSensor;
+      tiempoMaxPicoSensor = ahora;
+      if (modoActual == MODO_SENSOR) {
+        dispararLatidoSensor(ahora);
+      } else {
+        ultimoDisparoSensorMs = ahora;
       }
     }
-    ultimoLatidoSensorMs = ahora;
+  } else {
+    if (senalFiltradaSensor > maxEnPicoSensor) {
+      maxEnPicoSensor = senalFiltradaSensor;
+      tiempoMaxPicoSensor = ahora;
+    } else if (!latidoEmitidoEnPicoSensor && senalFiltradaSensor < (maxEnPicoSensor * 0.90f)) {
+      latidoEmitidoEnPicoSensor = true;
+      registrarLatidoSensor(tiempoMaxPicoSensor);
+    }
+
+    if (senalFiltradaSensor < umbralBajo) {
+      if (!latidoEmitidoEnPicoSensor) {
+        latidoEmitidoEnPicoSensor = true;
+        registrarLatidoSensor(tiempoMaxPicoSensor);
+      }
+      enPicoSensor = false;
+    }
+  }
+}
+
+void actualizarSensorMax30102(unsigned long ahora) {
+  // Si no se detectó al encender, reintentar periódicamente en Modo Sensor
+  if (!sensorDisponible) {
+    if ((ahora - ultimoReintentoSensorMs) >= REINTENTO_SENSOR_MS) {
+      ultimoReintentoSensorMs = ahora;
+      if (iniciarSensorMax30102()) {
+        imprimirEvento("[SENSOR] MAX30102 detectado e iniciado (Apoye el dedo).");
+      }
+    }
+    return;
+  }
+
+  // Vaciar todas las muestras nuevas del FIFO sin bloquear el loop
+  sensorPulso.check();
+  unsigned long ahoraLectura = millis();
+  while (sensorPulso.available()) {
+    uint32_t valorIR = sensorPulso.getFIFOIR();
+    procesarMuestraSensor(valorIR, ahoraLectura);
+    sensorPulso.nextSample();
+  }
+
+  // Si pasa demasiado tiempo sin detectar un latido con el dedo apoyado, volver a espera
+  if (dedoDetectado && ultimoDisparoSensorMs > 0 && (ahoraLectura - ultimoDisparoSensorMs) > TIMEOUT_PULSO_SENSOR_MS) {
+    pulsoListo = false;
+    ultimoLatidoSensorMs = 0;
+    ultimoDisparoSensorMs = 0;
+    indiceHistorial = 0;
+    muestrasValidas = 0;
+    if (modoActual == MODO_SENSOR && !estadoIdleEmitido) {
+      estadoIdleEmitido = true;
+      emitirEventoAudio("@IDLE");
+    }
   }
 }
 
@@ -344,6 +518,7 @@ void gestionarBotones(unsigned long ahora) {
   // --- BOTÓN 1: MODO SENSOR MAX30102 ---
   if (botonPresionado(btnSensor, ahora)) {
     if (modoActual == MODO_SENSOR) {
+      modoBase = MODO_POTENCIOMETRO;
       modoActual = MODO_POTENCIOMETRO;
       faseCiclo = 0.0f;
       reiniciarCicloAudio();
@@ -351,6 +526,7 @@ void gestionarBotones(unsigned long ahora) {
       imprimirEvento("[MODO] Potenciometro (Base)");
       emitirEventoAudio("@MODO,POT");
     } else {
+      modoBase = MODO_SENSOR;
       modoActual = MODO_SENSOR;
       reiniciarFiltroSensor();
       faseCiclo = 0.0f;
@@ -370,18 +546,19 @@ void gestionarBotones(unsigned long ahora) {
   // --- BOTÓN 2: MODO ARRITMIA ---
   if (botonPresionado(btnArritmia, ahora)) {
     if (modoActual == MODO_ARRITMIA) {
-      modoActual = modoPrevioArritmia;
+      modoActual = modoBase;
       faseCiclo = 0.0f;
       reiniciarCicloAudio();
-      imprimirEvento("[MODO] Saliendo de Arritmia -> Volviendo al modo anterior");
-      emitirEventoAudio(modoActual == MODO_SENSOR ? "@MODO,SEN" : "@MODO,POT");
-    } else {
-      // Guardar a qué modo volver (Potenciómetro o Sensor)
+      estadoIdleEmitido = false;
       if (modoActual == MODO_SENSOR) {
-        modoPrevioArritmia = MODO_SENSOR;
+        latidoSensorActivo = false;
+        imprimirEvento("[MODO] Saliendo de Arritmia -> Volviendo a Sensor MAX30102");
+        emitirEventoAudio("@MODO,SEN");
       } else {
-        modoPrevioArritmia = MODO_POTENCIOMETRO;
+        imprimirEvento("[MODO] Saliendo de Arritmia -> Volviendo a Potenciometro");
+        emitirEventoAudio("@MODO,POT");
       }
+    } else {
       modoActual = MODO_ARRITMIA;
       indiceArritmia = 0;
       enPausaArritmia = false;
@@ -453,6 +630,12 @@ void ejecutarLatidoCoordinado(unsigned long duracionCicloMs, uint16_t pausaExtra
       }
       faseCiclo = 0.0f;
       indiceArritmia = (indiceArritmia + 1) % TOTAL_PASOS_ARRITMIA;
+    } else if (modoActual == MODO_SENSOR) {
+      // Disparo 1 a 1: completa este latido y espera en reposo el próximo pulso real
+      latidoSensorActivo = false;
+      faseCiclo = 0.0f;
+      llevarAReposo();
+      return;
     } else {
       faseCiclo -= (int)faseCiclo; // Mantener continuidad en [0.0, 1.0)
     }
@@ -538,13 +721,21 @@ void ejecutarDesfibrilacion(unsigned long ahora) {
     }
   } 
   else {
-    // Fase 3: Recupera el ritmo sinusal normal controlado por el potenciómetro
-    modoActual = MODO_POTENCIOMETRO;
+    // Fase 3: Recupera el ritmo sinusal normal en el modo base anterior (Potenciómetro o Sensor)
+    modoActual = modoBase;
     faseCiclo = 0.0f;
     reiniciarCicloAudio();
     estadoIdleEmitido = false;
-    imprimirEvento("[OK] Ritmo normal restaurado (Potenciometro).");
-    emitirEventoAudio("@OK");
+    if (modoActual == MODO_SENSOR) {
+      latidoSensorActivo = false;
+      imprimirEvento("[OK] Ritmo normal restaurado (Sensor MAX30102).");
+      emitirEventoAudio("@OK");
+      emitirEventoAudio("@MODO,SEN");
+    } else {
+      imprimirEvento("[OK] Ritmo normal restaurado (Potenciometro).");
+      emitirEventoAudio("@OK");
+      emitirEventoAudio("@MODO,POT");
+    }
   }
 }
 
@@ -566,9 +757,9 @@ void reportarEstadoSerial(unsigned long ahora) {
       } else if (!dedoDetectado) {
         Serial.println(F("Esperando dedo (Reposo)"));
       } else if (!pulsoListo) {
-        Serial.println(F("Detectando primeros latidos..."));
+        Serial.println(F("Detectando pulso..."));
       } else {
-        Serial.print(F("BPM Persona: "));
+        Serial.print(F("BPM Persona (1:1): "));
         Serial.println(bpmSensor);
       }
       break;
@@ -609,16 +800,16 @@ void setup() {
   potFiltrado = analogRead(PIN_POT);
   randomSeed(analogRead(A1));
 
-  // Inicializar MAX30102 por I2C (A4 = SDA, A5 = SCL)
+  // Inicializar I2C con timeout de protección y MAX30102 (A4 = SDA, A5 = SCL)
   // Si aún no está conectado, el resto del proyecto funciona igual sin bloquearse.
-  if (sensorPulso.begin(Wire, I2C_SPEED_FAST)) {
-    sensorPulso.setup();                    // Configuración óptima para checkForBeat()
-    sensorPulso.setPulseAmplitudeRed(0x0A); // LED rojo tenue indica encendido
-    sensorPulso.setPulseAmplitudeGreen(0);  // Apagar LED verde
-    sensorDisponible = true;
+  Wire.begin();
+#if defined(WIRE_HAS_TIMEOUT)
+  Wire.setWireTimeout(25000, true);
+#endif
+
+  if (iniciarSensorMax30102()) {
     imprimirEvento("[INIT] Sensor MAX30102 iniciado correctamente.");
   } else {
-    sensorDisponible = false;
     imprimirEvento("[AVISO] No se encontro el MAX30102. El resto de modos funciona normal.");
   }
 
@@ -629,15 +820,17 @@ void setup() {
 
 void loop() {
   unsigned long ahora = millis();
-  unsigned long dtMs = ahora - ultimoUpdateCicloMs;
-  ultimoUpdateCicloMs = ahora;
 
   // 1. Leer entradas continuamente sin bloquear el procesador
   gestionarBotones(ahora);
   actualizarPotenciometro();
-  if (modoActual == MODO_SENSOR || modoPrevioArritmia == MODO_SENSOR) {
+  if (modoActual == MODO_SENSOR || modoBase == MODO_SENSOR) {
     actualizarSensorMax30102(ahora);
+    ahora = millis(); // Sincroniza reloj post-I2C para servos y fase
   }
+
+  unsigned long dtMs = ahora - ultimoUpdateCicloMs;
+  ultimoUpdateCicloMs = ahora;
 
   // 2. Ejecutar comportamiento según el modo activo
   switch (modoActual) {
@@ -648,15 +841,17 @@ void loop() {
     }
 
     case MODO_SENSOR: {
-      if (sensorDisponible && dedoDetectado && pulsoListo) {
-        unsigned long duracionMs = 60000UL / (unsigned long)bpmSensor;
+      if (sensorDisponible && dedoDetectado && latidoSensorActivo) {
+        // Duración de la animación ajustada al BPM medido (tope 950 ms para que
+        // la contracción siga siendo ágil en pulsos lentos y espere en reposo el próximo pico)
+        unsigned long duracionMs = constrain(60000UL / (unsigned long)bpmSensor, 330UL, 950UL);
         ejecutarLatidoCoordinado(duracionMs, 0, 1.0f, dtMs, ahora);
       } else {
-        // Sin dedo o calibrando el primer pulso: corazón quieto en reposo
+        // Sin dedo o esperando el próximo pulso real: corazón quieto en reposo
         faseCiclo = 0.0f;
         reiniciarCicloAudio();
         llevarAReposo();
-        if (!estadoIdleEmitido) {
+        if (!dedoDetectado && !estadoIdleEmitido) {
           estadoIdleEmitido = true;
           emitirEventoAudio("@IDLE");
         }
